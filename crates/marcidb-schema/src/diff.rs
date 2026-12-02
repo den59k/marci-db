@@ -263,7 +263,8 @@ fn carry_enum_ids(new: &mut Schema, old: &Schema) {
 }
 
 /// Brings each entity's field order to canonical: keys, then Body (by offset_pos), then Virtual.
-/// This is the row-format invariant. Index references (condition.field_index, enum variants, rev_field_idx) are remapped.
+/// This is the row-format invariant. Every reference to a field by index is remapped: condition.field_index,
+/// enum variants, rev_field_idx, rev_dependencies, unique_groups.
 fn canonicalize_field_order(schema: &mut Schema) {
     let mut perms: Vec<Vec<usize>> = Vec::with_capacity(schema.models.len());
     for entity in schema.models.iter_mut() {
@@ -309,6 +310,16 @@ fn canonicalize_field_order(schema: &mut Schema) {
         // exactly the kind of window that never reproduces on demand.
         for dep in entity.rev_dependencies.iter_mut() {
             dep.field_index = perms[dep.model_index][dep.field_index];
+        }
+
+        // A unique group addresses its fields by index as well. Left behind, the group named whatever
+        // fields had landed on the old indexes: uniqueness was enforced on the wrong columns, with one
+        // field's key encoding applied to another's bytes, and an upsert by the declared fields was
+        // refused. The parts are then put back in field order, which is the order a load from the snapshot
+        // gives them (`resolve_unique_groups`) — the tree's key is laid out the same both ways.
+        for group in entity.unique_groups.iter_mut() {
+            for (fi, _) in group.parts.iter_mut() { *fi = self_perm[*fi]; }
+            group.parts.sort_by_key(|(fi, _)| *fi);
         }
     }
 }
@@ -432,7 +443,7 @@ fn on_delete_attr(field: &Field) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{diff, reconcile};
-    use crate::{FieldLocation, MigrateError, MigrateOp, Schema, parse_schema};
+    use crate::{FieldIndex, FieldLocation, MigrateError, MigrateOp, Schema, parse_schema};
 
     fn diff_text(old: &str, new: &str) -> Result<Vec<MigrateOp>, MigrateError> {
         diff(&parse_schema(old), &parse_schema(new))
@@ -652,5 +663,221 @@ mod tests {
         reconcile(&mut v2, &v1);
         assert_eq!(body_offset(&v2, "M", "d"), 16, "d must NOT reuse retired slot 8");
         assert!(v2.models[0].retired_slots.contains(&8), "retirement carried forward");
+    }
+
+    /// Every cache that names a field by index follows the fields when `reconcile` reorders them. `c` is
+    /// new, so it takes the last slot and moves below `b`; the relation list moves below them all.
+    #[test]
+    fn reconcile_keeps_index_references_on_their_fields() {
+        let old = parse_schema("model M {
+  a Int
+  b String
+}
+model N {
+  m M
+}");
+        let text = "model M {
+  ns N[]
+  c String @unique(g)
+  a Int @unique(g)
+  b String
+}
+model N {
+  m M
+}";
+        let mut new = parse_schema(text);
+        reconcile(&mut new, &old);
+
+        let m = &new.models[0];
+        assert_eq!(m.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["id", "a", "b", "c", "ns"]);
+        let group = &m.unique_groups[0];
+        assert_eq!(group.field_names(m), ["a", "c"]);
+        assert!(matches!(group.parts[0].1, FieldIndex::Number { .. }) && matches!(group.parts[1].1, FieldIndex::Value { .. }));
+
+        // the same as a load from the snapshot gives, and a second sync of the same text is a no-op
+        let loaded = crate::parse_snapshot(&crate::serialize_snapshot(&new)).unwrap();
+        assert_eq!(loaded.models[0].unique_groups[0].field_names(&loaded.models[0]), ["a", "c"]);
+        let mut again = parse_schema(text);
+        reconcile(&mut again, &loaded);
+        assert_eq!(diff(&loaded, &again).unwrap(), vec![]);
+    }
+
+    /// Everything the engine reads from a `Schema`, as text that does not depend on hash order. Left out:
+    /// the attributes only the parser reads (`@id`, `@list`, `@bind`) and `full_name` (error text).
+    fn shape(schema: &Schema) -> Vec<String> {
+        use crate::{Attribute, FieldExistsCondition, FieldType};
+        let mut out = vec![];
+        for e in schema.models.iter() {
+            let mut deps: Vec<String> = e.rev_dependencies.iter()
+                .map(|d| format!("{}.{} {:?}", schema.models[d.model_index].name, schema.models[d.model_index].fields[d.field_index].name, d.constraint))
+                .collect();
+            deps.sort();
+            out.push(format!("{} payload={} autoinsert={} retired={:?} groups={:?} deps={:?}",
+                e.name, e.payload_offset, e.autoinsert, e.retired_slots, e.unique_groups, deps));
+            for f in e.fields.iter() {
+                let ty = match &f.ty {
+                    FieldType::Enum(info) => {
+                        let mut fields: Vec<_> = info.variants.iter().map(|(id, v)| { let mut v = v.clone(); v.sort(); (*id, v) }).collect();
+                        fields.sort();
+                        let mut ids: Vec<_> = info.variants_map.iter().collect();
+                        ids.sort();
+                        let mut names: Vec<_> = info.variants_names_map.iter().collect();
+                        names.sort();
+                        format!("Enum {:?} {:?} {:?}", fields, ids, names)
+                    }
+                    other => format!("{:?}", other),
+                };
+                let condition = match &f.condition {
+                    FieldExistsCondition::EnumValue { field_index, variants } => {
+                        let mut variants = variants.clone();
+                        variants.sort();
+                        format!("{} in {:?}", e.fields[*field_index].name, variants)
+                    }
+                    FieldExistsCondition::None => "always".to_string(),
+                };
+                let attributes: Vec<_> = f.attributes.iter()
+                    .filter(|a| !matches!(a, Attribute::Id | Attribute::List | Attribute::BindUnresolved(_)))
+                    .collect();
+                out.push(format!("{}.{} {:?} nullable={} {:?} default={:?} indexes={:?} when={} format={:?} {}",
+                    e.name, f.name, f.location, f.nullable, attributes, f.default_value, f.indexes, condition, f.format, ty));
+            }
+        }
+        out
+    }
+
+    /// The schema a `$sync` leaves in memory and the schema a reopen loads from the snapshot it stored are
+    /// two builds of the same thing, and the engine runs on either. Where they differ, a database behaves
+    /// one way until the restart and another after — every cache `reconcile` forgot to move
+    /// (`rev_dependencies`, `unique_groups`) and every flag the snapshot loader forgot to restore
+    /// (`autoinsert`) was a bug of exactly this shape. So: a schema with every kind of field, then the same
+    /// one with the lines shuffled and fields added everywhere, compared whole.
+    #[test]
+    fn a_synced_schema_is_the_schema_a_reopen_loads() {
+        let v1 = "
+model User {
+    id          Byte[16]      @id   @format(uuid)
+    name        String
+    info        UserInfo?
+    posts       Post[]        @bind(Post.author)
+    n           Int           @default(autoincrement())
+}
+struct UserInfo {
+    bio         String
+    age         Int
+}
+model Post {
+    title       String
+    author      User?         @onDelete(SetNull)
+    kind        Kind
+}
+enum Kind {
+    plain
+    video {
+        url   String
+    }
+}
+model Project {
+    name        String
+    users       UserRole[]
+    tags        Tag[]         @list
+}
+model Tag {
+    name   String @unique
+}
+enum Role {
+    creator
+    admin {
+        level     Int
+    }
+    admin | creator {
+        sign      String
+    }
+}
+struct UserRole {
+    user        User          @id
+    role        Role
+}
+";
+        let v2 = "
+model Tag {
+    extra  Int?
+    color  String?
+    name   String @unique
+}
+model Post {
+    owner       User?         @onDelete(Cascade)
+    kind        Kind
+    slug        String?       @unique(k)
+    rating      Int           @default(0) @index
+    author      User?         @onDelete(SetNull)
+    title       String        @unique(k)
+    m           Int           @default(autoincrement())
+}
+enum Kind {
+    audio {
+        len   Int
+    }
+    video {
+        url   String
+        hd    Bool
+    }
+    plain
+}
+model User {
+    owned       Post[]        @bind(Post.owner)
+    posts       Post[]        @bind(Post.author)
+    email       String?       @unique
+    info        UserInfo?
+    id          Byte[16]      @id   @format(uuid)
+    n           Int           @default(autoincrement())
+    name        String
+}
+struct UserInfo {
+    city        String?
+    age         Int
+    bio         String
+}
+struct UserRole {
+    since       Int?
+    role        Role
+    user        User          @id
+}
+enum Role {
+    guest
+    admin {
+        badge     String?
+        level     Int
+    }
+    admin | creator {
+        sign      String
+    }
+    creator
+}
+model Project {
+    tags        Tag[]         @list
+    users       UserRole[]
+    name        String
+}
+";
+        let reload = |schema: &Schema| crate::parse_snapshot(&crate::serialize_snapshot(schema)).unwrap();
+
+        // the first sync of a database
+        let mut first = parse_schema(v1);
+        reconcile(&mut first, &Schema { models: vec![] });
+        let stored = reload(&first);
+        assert_eq!(shape(&first), shape(&stored));
+
+        // a sync that moves and adds fields
+        let mut second = parse_schema(v2);
+        reconcile(&mut second, &stored);
+        assert!(diff(&stored, &second).unwrap().len() > 10);
+        let stored = reload(&second);
+        assert_eq!(shape(&second), shape(&stored));
+
+        // the same text again: nothing to do, and still the same schema
+        let mut third = parse_schema(v2);
+        reconcile(&mut third, &stored);
+        assert_eq!(diff(&stored, &third).unwrap(), vec![]);
+        assert_eq!(shape(&third), shape(&stored));
     }
 }

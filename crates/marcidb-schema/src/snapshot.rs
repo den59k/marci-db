@@ -263,6 +263,10 @@ pub fn parse_snapshot(text: &str) -> Result<Schema, SchemaError> {
     let mut entity = Entity::new(se.name.clone(), fields);
     entity.payload_offset = payload_offset;
     entity.retired_slots = se.retired.clone();
+    // A struct's model is the one written inline through its parent (`autoinsert`). The snapshot does not
+    // spell that out: the synthetic `@parent_id` key marks it. Without this a database opened without a
+    // `$sync` (or changed by `$migrate`) refused every struct value as a row with no id.
+    entity.autoinsert = entity.fields.iter().any(|f| f.name == "@parent_id");
     models.push(entity);
   }
 

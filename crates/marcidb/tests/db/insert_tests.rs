@@ -119,3 +119,24 @@ fn base_insert_test() {
     ]));
   }
 }
+
+/// A struct value is written through its parent — also on a database that was opened from its stored
+/// snapshot and never synced: the loader has to know which models are structs.
+#[test]
+fn a_struct_is_written_after_a_reopen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let schema = "model User {\n  name String\n  info Info?\n  roles Role[]\n}\nstruct Info {\n  bio String\n}\nstruct Role {\n  title String\n}";
+    let select = json!({ "name": true, "info": { "bio": true }, "roles": { "title": true } });
+    {
+        let db = MarciDB::new(schema, &path);
+        insert_data(&db, "User", json!({ "name": "a", "info": { "bio": "x" }, "roles": [{ "title": "t" }] }));
+    }
+    let db = MarciDB::open(&path);
+    let b = insert_data(&db, "User", json!({ "name": "b", "info": { "bio": "y" }, "roles": [{ "title": "u" }] }));
+    crate::db::update_data(&db, "User", &b, json!({ "info": { "$set": { "bio": "z" } } }));
+    assert_eq!(get_data(&db, "User", select), json!([
+        { "name": "a", "info": { "bio": "x" }, "roles": [{ "title": "t" }] },
+        { "name": "b", "info": { "bio": "z" }, "roles": [{ "title": "u" }] },
+    ]));
+}
