@@ -517,7 +517,7 @@ pub extern "C" fn marci_snapshot(handle: *mut DbHandle) -> *mut c_char {
     })
 }
 
-/// Rebuilds every model's `@custom` indexes from current data. Returns `{ ok, indexed: <tree count> }`.
+/// Rebuilds every model's `@custom` indexes and `@unique(<name>)` groups from current data. Returns `{ ok, indexed: <tree count> }`.
 #[unsafe(no_mangle)]
 pub extern "C" fn marci_reindex_all(handle: *mut DbHandle) -> *mut c_char {
     run(|| {

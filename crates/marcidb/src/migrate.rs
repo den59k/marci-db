@@ -180,7 +180,7 @@ fn drop_entity_trees(tx: &WriteTransaction, entity: &Entity) -> Result<(), canop
 }
 
 /// Builds a composite unique index from the existing rows; two rows with the same parts refuse the migration.
-fn build_unique_group(tx: &WriteTransaction, schema: &Schema, entity: &str, name: &str) -> Result<(), MigrateApplyError> {
+pub(crate) fn build_unique_group(tx: &WriteTransaction, schema: &Schema, entity: &str, name: &str) -> Result<(), MigrateApplyError> {
   let entity = find_entity(schema, entity);
   let group = entity.unique_groups.iter().find(|g| g.name == name)
     .unwrap_or_else(|| panic!("unique group {}.{} not found", entity.name, name));

@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::{Arc, atomic::AtomicU64}};
 use canopydb::{Database, Transaction, Tree, WriteTransaction};
 use serde_json::Value;
 
-use crate::{Field, MarciTransaction, StorageError, aggregate_op::{AggregateOp, AggregateResult, process_aggregate}, delete_op::DeleteError, journal::Journals, watch::Watches, error::RequireTree, index_provider::{IndexTree, ProviderError, ProviderRegistry, RowScan, SearchHit}, migrate::{META_TREE, MigrateApplyError, apply, create_entity_trees}, query_op::{DecodeCtx, QueryOp, TransationContext, decode_row, process_query_many, process_query_one, process_where}, schema::{Entity, FieldDefault, FieldIndex, Schema, parse_schema, parse_snapshot, serialize_snapshot, wire_fingerprint}, update_op::{UpdateError, UpdateOp}, utils::get_data, write_op::{InsertError, WriteOp}};
+use crate::{Field, MarciTransaction, StorageError, aggregate_op::{AggregateOp, AggregateResult, process_aggregate}, delete_op::DeleteError, journal::Journals, watch::Watches, error::RequireTree, index_provider::{IndexTree, ProviderError, ProviderRegistry, RowScan, SearchHit}, migrate::{META_TREE, MigrateApplyError, apply, build_unique_group, create_entity_trees}, query_op::{DecodeCtx, QueryOp, TransationContext, decode_row, process_query_many, process_query_one, process_where}, schema::{Entity, FieldDefault, FieldIndex, Schema, parse_schema, parse_snapshot, serialize_snapshot, wire_fingerprint}, update_op::{UpdateError, UpdateOp}, utils::get_data, write_op::{InsertError, WriteOp}};
 
 /// Storage-engine options threaded into `MarciDB::try_*_with_options`. Defaults match the durable
 /// `MarciDB::new`/`open` path; the embedding/test layer flips `disable_fsync` for fast, ephemeral DBs.
@@ -378,13 +378,27 @@ impl MarciDB {
 
   // ─────────────────────────────── module (`@custom`) indexes ───────────────────────────────
 
-  /// Rebuilds every `@custom` index of `entity` from current data, in one write transaction.
-  /// Returns the number of index trees rebuilt. The engine primitive behind the server's `$reindex`.
+  /// Rebuilds every `@custom` index and every `@unique(<name>)` group of `entity` from current data, in one
+  /// write transaction. Returns the number of index trees rebuilt. The engine primitive behind the
+  /// server's `$reindex`.
+  ///
+  /// A group's tree is dropped and built from the rows, as the migration that added it built it: the way
+  /// to repair one that no longer matches them (a `$sync` that reordered fields once built it over the wrong
+  /// fields). Rows that collide on the group are `ReindexError::UniqueViolation`, and nothing changes.
   pub fn reindex_entity(&self, entity: &Entity) -> Result<usize, ReindexError> {
     let tx = self.db.begin_write()?;
     let mut count = 0;
     for field in entity.fields.iter() {
       count += self.reindex_field_in_tx(&tx, entity, field)?;
+    }
+    for group in entity.unique_groups.iter() {
+      tx.delete_tree(group.tree_name.as_bytes())?;
+      build_unique_group(&tx, &self.schema, &entity.name, &group.name).map_err(|e| match e {
+        MigrateApplyError::UniqueViolation { field } => ReindexError::UniqueViolation { field },
+        MigrateApplyError::Storage(e) => ReindexError::Storage(e),
+        other => unreachable!("building a unique group: {}", other),
+      })?;
+      count += 1;
     }
     tx.commit()?;
     // A search over a rebuilt index may answer otherwise.
@@ -463,6 +477,8 @@ pub enum ReindexError {
   NoProvider(String),
   /// `search_custom` was called on a field that has no `@custom` index.
   NotCustom(String),
+  /// A `@unique(<name>)` group cannot be rebuilt: two rows hold the same values of its fields.
+  UniqueViolation { field: String },
   Provider(ProviderError),
   Storage(StorageError),
 }
@@ -472,6 +488,7 @@ impl std::fmt::Display for ReindexError {
     match self {
       ReindexError::NoProvider(name) => write!(f, "no index provider registered for '@custom({})'", name),
       ReindexError::NotCustom(field) => write!(f, "field '{}' has no @custom index", field),
+      ReindexError::UniqueViolation { field } => write!(f, "unique violation on {} in existing data", field),
       ReindexError::Provider(e) => write!(f, "{}", e),
       ReindexError::Storage(e) => write!(f, "{:?}", e),
     }
@@ -530,4 +547,61 @@ pub fn get_max_id(tree: &Tree, entity: &Entity, field: &Field, schema: &Schema) 
       u64::from_be_bytes(data.try_into().expect("counter value must be 8 bytes")) + 1
     })
     .unwrap_or(1))
+}
+
+#[cfg(test)]
+mod reindex_tests {
+  use serde_json::{Value, json};
+
+  use crate::{InsertError, MarciDB, ReindexError, parse_insert};
+
+  fn insert(db: &MarciDB, data: Value) -> Result<Vec<u8>, InsertError> {
+    let entity = db.get_model("Seat").unwrap();
+    db.insert_item(entity, &parse_insert(&db.schema, entity, &data).unwrap())
+  }
+
+  /// A unique group's tree that does not match the rows — emptied here, with an entry no row owns left in
+  /// it, which is what a tree built over the wrong fields amounts to — is rebuilt from the rows by a
+  /// reindex. Rows that collide refuse it and leave everything as it was.
+  #[test]
+  fn a_reindex_rebuilds_a_unique_group_from_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MarciDB::new("model Seat {\n  row String @unique(place)\n  number Int @unique(place)\n}", dir.path().to_str().unwrap());
+    let entity = db.get_model("Seat").unwrap();
+    let tree_name = entity.unique_groups[0].tree_name.as_bytes();
+    insert(&db, json!({ "row": "A", "number": 1 })).unwrap();
+    insert(&db, json!({ "row": "A", "number": 2 })).unwrap();
+
+    let damage = || {
+      let tx = db.db.begin_write().unwrap();
+      tx.delete_tree(tree_name).unwrap();
+      tx.get_or_create_tree(tree_name).unwrap().insert(b"B\0\0\0\0\0\0\0\0\x07stale", &[]).unwrap();
+      tx.commit().unwrap();
+    };
+    let entries = || {
+      let rx = db.db.begin_read().unwrap();
+      rx.get_tree(tree_name).unwrap().unwrap().iter().unwrap().count()
+    };
+
+    // damaged: a duplicate goes in
+    damage();
+    let dup = insert(&db, json!({ "row": "A", "number": 1 })).unwrap();
+
+    // the rows collide: refused, the tree untouched
+    match db.reindex_entity(entity) {
+      Err(ReindexError::UniqueViolation { field }) => assert_eq!(field, "Seat.row, Seat.number"),
+      other => panic!("expected a unique violation, got {:?}", other.map_err(|e| e.to_string())),
+    }
+    assert_eq!(entries(), 2); // the stale entry and the duplicate's own
+
+    // without the duplicate: one entry per row, the stale one gone, the group enforced again
+    db.delete_item(entity, &dup).unwrap();
+    damage();
+    assert_eq!(db.reindex_entity(entity).unwrap(), 1);
+    assert_eq!(entries(), 2);
+    assert_eq!(insert(&db, json!({ "row": "A", "number": 1 })).unwrap_err().kind(), "unique");
+    assert_eq!(insert(&db, json!({ "row": "A", "number": 2 })).unwrap_err().kind(), "unique");
+    insert(&db, json!({ "row": "B", "number": 7 })).unwrap();
+    assert_eq!(entries(), 3);
+  }
 }

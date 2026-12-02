@@ -279,6 +279,7 @@ impl OpError {
       OpError::Delete(e) => e.kind(),
       OpError::Upsert(e) => e.kind(),
       OpError::Journal(JournalError::NotFound { .. }) => "not_found",
+      OpError::Reindex(ReindexError::UniqueViolation { .. }) => "unique",
       _ => "bad_request",
     }
   }
@@ -289,6 +290,7 @@ impl OpError {
       OpError::Update(e) => e.field(),
       OpError::Delete(e) => e.field(),
       OpError::Upsert(e) => e.field(),
+      OpError::Reindex(ReindexError::UniqueViolation { field }) => Some(field),
       _ => None,
     }
   }

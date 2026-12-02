@@ -299,7 +299,7 @@ Node doesn't support text import attributes.
 - `$migrate(migrationText)` — apply a *single* migration's `.march` actions (low-level; not
   idempotent — prefer `migrate`). **await it.**
 - `$snapshot()` — current materialized schema snapshot text.
-- `reindexAll()` — rebuild every model's `@custom` (vector / full-text) indexes.
+- `reindexAll()` — rebuild every model's `@custom` (vector / full-text) indexes and `@unique(<name>)` groups from the rows.
 - `backup(path)` — consistent backup to a `.marcibin` file on a native thread; resolves to
   `{ bytes, trees, entries, schemaVersion, createdAt }` (see [Backups](#backups)).
 - `listen({ port, host?, token?, name? })` — serve the server's HTTP API for this database on a local
