@@ -912,3 +912,51 @@ async fn a_row_is_named_in_the_path_by_a_uuid_or_an_encoded_string() {
     assert_eq!(note_of("a b/c=d"), Some(json!("renamed")));
     assert_eq!(note_of("plain"), Some(json!("new")));
 }
+
+/// The whole cycle over HTTP on a database reopened from disk: variants with spaces in the stored schema.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enum_with_spaces_is_backed_up_and_restored_after_a_restart() {
+    let mut server = start(None).await;
+    let schema = "enum Status {\n  Подтверждено\n  На проверке\n}\nmodel Sheet {\n  status Status\n}";
+    assert_eq!(post(&server, "/app/$sync", schema).await.status, StatusCode::OK);
+    assert_eq!(post(&server, "/app/Sheet/insert", json!({ "status": "На проверке" }).to_string()).await.status, StatusCode::OK);
+    let before = request(&server, Method::GET, "/app/$snapshot", Bytes::new(), None).await;
+
+    // "Restart": a new server over a restored-from-disk copy of the directory (the first still holds its lock).
+    let backup = request(&server, Method::GET, "/app/$backup", Bytes::new(), None).await;
+    assert_eq!(backup.status, StatusCode::OK);
+    let dir = tempfile::tempdir().unwrap();
+    drop(MarciDB::restore(dir.path().join("app").to_str().unwrap(), &backup.body[..], &RestoreOptions::default()).unwrap());
+    let addr = listen(ServerContext::directory(dir.path().to_path_buf(), None)).await;
+    server = TestServer { addr, dir };
+
+    let backup = request(&server, Method::GET, "/app/$backup", Bytes::new(), None).await;
+    assert_eq!(backup.status, StatusCode::OK, "{:?}", backup.body);
+    let restored = post(&server, "/app/$restore?into=copy", backup.body).await;
+    assert_eq!(restored.status, StatusCode::OK, "{:?}", restored.body);
+    for db in ["app", "copy"] {
+        let snapshot = request(&server, Method::GET, &format!("/{}/$snapshot", db), Bytes::new(), None).await;
+        assert_eq!((snapshot.status, &snapshot.body), (StatusCode::OK, &before.body));
+        let rows = post(&server, &format!("/{}/Sheet/findMany", db), json!({ "status": true }).to_string()).await;
+        assert_eq!(rows.json(), json!([{ "status": "На проверке" }]));
+    }
+}
+
+/// A stored schema that cannot be read answers with the reason, not with a panicked task.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_stored_schema_is_named_in_the_error() {
+    let server = start(None).await;
+    let mut schema = marcidb::parse_schema("model User {\n  name String\n}");
+    schema.models[0].fields[1].name = "full name".to_string();
+    let path = server.dir.path().join("bad");
+    std::fs::create_dir_all(&path).unwrap();
+    drop(MarciDB::create(schema, path.to_str().unwrap()));
+
+    for route in ["/bad/$backup", "/bad/$snapshot"] {
+        let reply = request(&server, Method::GET, route, Bytes::new(), None).await;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        let body = reply.json();
+        assert_eq!(body["kind"], json!("internal"));
+        assert!(body["error"].as_str().unwrap().contains("the stored schema cannot be read"), "{}", body);
+    }
+}

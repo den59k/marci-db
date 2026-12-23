@@ -8,6 +8,8 @@ use canopydb::{Transaction, Tree};
 /// - `MissingTree` — an expected tree (entity/index) was absent. This is a structural invariant
 ///   (schema ⟺ storage) rather than a transient fault; it surfaces only on corruption or a desync, and is
 ///   propagated rather than panicked so a single request fails cleanly instead of taking the thread down.
+/// - `InvalidSchema` — the schema snapshot stored in the database cannot be read: it is damaged, or written by
+///   an engine version with a syntax this one does not know. The database is not opened.
 ///
 /// The wrapper is needed because `canopydb::Error` doesn't implement `PartialEq`/`Clone`
 /// (it contains `io::Error` inside), while domain errors (`InsertError` and others) are compared in tests.
@@ -16,6 +18,7 @@ use canopydb::{Transaction, Tree};
 pub enum StorageError {
   Backend(canopydb::Error),
   MissingTree(String),
+  InvalidSchema(String),
 }
 
 impl PartialEq for StorageError {
@@ -23,6 +26,7 @@ impl PartialEq for StorageError {
     match (self, other) {
       (StorageError::Backend(a), StorageError::Backend(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
       (StorageError::MissingTree(a), StorageError::MissingTree(b)) => a == b,
+      (StorageError::InvalidSchema(a), StorageError::InvalidSchema(b)) => a == b,
       _ => false,
     }
   }
@@ -33,6 +37,7 @@ impl fmt::Display for StorageError {
     match self {
       StorageError::Backend(e) => write!(f, "storage error: {}", e),
       StorageError::MissingTree(name) => write!(f, "storage error: tree '{}' is missing (database may be corrupt)", name),
+      StorageError::InvalidSchema(reason) => write!(f, "the stored schema cannot be read: {}", reason),
     }
   }
 }
@@ -41,7 +46,7 @@ impl std::error::Error for StorageError {
   fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
     match self {
       StorageError::Backend(e) => Some(e),
-      StorageError::MissingTree(_) => None,
+      StorageError::MissingTree(_) | StorageError::InvalidSchema(_) => None,
     }
   }
 }

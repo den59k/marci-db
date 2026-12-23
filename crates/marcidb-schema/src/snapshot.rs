@@ -389,15 +389,7 @@ fn parse_blocks(text: &str) -> Result<Vec<SnapEntity>, SchemaError> {
 }
 
 fn parse_field_line(line: &str) -> Result<SnapField, SchemaError> {
-  // name and type are the first two tokens without internal spaces; the rest are @-attributes
-  let line = line.trim();
-  let (name, rest) = line.split_once(char::is_whitespace)
-    .ok_or_else(|| SchemaError(format!("snapshot: expected '<name> <type>' in: \"{}\"", line)))?;
-  let rest = rest.trim_start();
-  let (type_str, attrs_str) = match rest.split_once(char::is_whitespace) {
-    Some((t, a)) => (t, a),
-    None => (rest, ""),
-  };
+  let (name, type_str, attrs_str) = split_field_line(line)?;
 
   let mut sf = SnapField {
     name: name.to_string(),
@@ -411,42 +403,117 @@ fn parse_field_line(line: &str) -> Result<SnapField, SchemaError> {
     variant_of: None,
   };
 
-  for token in split_attr_tokens(attrs_str) {
-    apply_attr_token(&mut sf, &token)?;
+  let is_enum = matches!(sf.ty, SnapType::Enum(_));
+  for token in split_attr_tokens(attrs_str, is_enum) {
+    apply_attr_token(&mut sf, &token[1..])?;
   }
 
   Ok(sf)
 }
 
-/// Splits the attribute string into `@` tokens, WITHOUT splitting on `@` inside parentheses
-/// (a value may contain `@`, e.g. `@rev(@parent_id)`) and without counting a paren inside a double-quoted
-/// string of a default (`@default({"p": ")"})`; `\` escapes the next char there)
-fn split_attr_tokens(s: &str) -> Vec<String> {
+/// Splits a snapshot field line into `(name, type, attributes)`. The type of an enum field carries the variant
+/// names, which are free text (`Enum(На проверке=0,Done (late)=1)`), so its end is found by the variant ids,
+/// not by whitespace.
+pub(crate) fn split_field_line(line: &str) -> Result<(&str, &str, &str), SchemaError> {
+  let line = line.trim();
+  let (name, rest) = line.split_once(char::is_whitespace)
+    .ok_or_else(|| SchemaError(format!("snapshot: expected '<name> <type>' in: \"{}\"", line)))?;
+  let rest = rest.trim_start();
+  let type_len = if rest.starts_with(ENUM_PREFIX) {
+    scan_enum_type(rest).ok_or_else(|| SchemaError(format!("snapshot: malformed enum type in: \"{}\"", line)))?.1
+  } else {
+    rest.find(char::is_whitespace).unwrap_or(rest.len())
+  };
+  Ok((name, &rest[..type_len], rest[type_len..].trim_start()))
+}
+
+const ENUM_PREFIX: &str = "Enum(";
+
+/// Reads the `Enum(name=id,name=id)` that `s` starts with: its variants and its length in bytes. A name ends
+/// only at `=<digits>` followed by `,` or by the closing `)`, and the closing `)` is followed by whitespace or
+/// the end — any other `=`, `,`, `(`, `)` or space belongs to the name. `None` — no complete enum type there.
+pub(crate) fn scan_enum_type(s: &str) -> Option<(Vec<(&str, u16)>, usize)> {
+  let body = s.strip_prefix(ENUM_PREFIX)?;
+  let ends_type = |after: &str| after.is_empty() || after.starts_with(char::is_whitespace);
+  if let Some(after) = body.strip_prefix(')') && ends_type(after) {
+    return Some((vec![], ENUM_PREFIX.len() + 1));
+  }
+
+  let mut pairs = vec![];
+  let mut name_start = 0;
+  for (eq, _) in body.match_indices('=') {
+    let tail = &body[eq + 1..];
+    let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+    let Ok(id) = tail[..digits].parse::<u16>() else { continue };
+    let after = &tail[digits..];
+    let closes = after.strip_prefix(')').is_some_and(ends_type);
+    if !closes && !after.starts_with(',') { continue; }
+
+    pairs.push((body[name_start..eq].trim(), id));
+    let next = eq + 1 + digits + 1;
+    if closes { return Some((pairs, ENUM_PREFIX.len() + next)); }
+    name_start = next;
+  }
+  None
+}
+
+/// Whether an enum variant name reads back from the snapshot unchanged. Checked when a schema is authored: the
+/// few names that spell the snapshot's own separators (`a=1,b`) must not reach the disk.
+pub(crate) fn is_storable_variant_name(name: &str) -> bool {
+  let ty = format!("{}{}=0)", ENUM_PREFIX, name);
+  let variant = format!("@variant(x:{})", name);
+  scan_enum_type(&ty).is_some_and(|(pairs, len)| pairs == [(name, 0)] && len == ty.len())
+    && split_attr_tokens(&variant, true) == [variant.as_str()]
+}
+
+/// Splits the attribute string into tokens, each starting at its `@`, WITHOUT splitting on `@` inside
+/// parentheses (a value may contain `@`, e.g. `@rev(@parent_id)`) and without counting a paren inside a
+/// double-quoted string of a default (`@default({"p": ")"})`; `\` escapes the next char there). Enum variant
+/// names are free text where quotes and parens need not pair up, so `@variant(...)` — and `@default(...)` of an
+/// enum field — end at the first `)` followed by the next attribute or the end of the line.
+pub(crate) fn split_attr_tokens(s: &str, is_enum: bool) -> Vec<&str> {
   let mut tokens = vec![];
-  let mut cur = String::new();
+  let mut rest = s;
+  while let Some(start) = rest.find('@') {
+    rest = &rest[start..];
+    let holds_names = rest.starts_with("@variant(") || (is_enum && rest.starts_with("@default("));
+    let end = if holds_names { names_attr_end(rest) } else { attr_end(rest) };
+    let token = rest[..end].trim_end();
+    if token.len() > 1 { tokens.push(token); }
+    rest = &rest[end..];
+  }
+  tokens
+}
+
+/// The end of the attribute `s` starts with: the next `@` outside parentheses and quoted strings
+fn attr_end(s: &str) -> usize {
   let mut depth = 0i32;
-  let mut started = false;
   let (mut in_string, mut escaped) = (false, false);
-  for ch in s.chars() {
+  for (i, ch) in s.char_indices().skip(1) {
     if in_string {
       if escaped { escaped = false } else if ch == '\\' { escaped = true } else if ch == '"' { in_string = false }
-      cur.push(ch);
       continue;
     }
     match ch {
-      '"' => { in_string = true; cur.push(ch); }
-      '@' if depth == 0 => {
-        if started && !cur.trim().is_empty() { tokens.push(cur.trim().to_string()); }
-        cur.clear();
-        started = true;
-      }
-      '(' => { depth += 1; cur.push(ch); }
-      ')' => { depth -= 1; cur.push(ch); }
-      _ => cur.push(ch),
+      '"' => in_string = true,
+      '@' if depth == 0 => return i,
+      '(' => depth += 1,
+      ')' => depth -= 1,
+      _ => {}
     }
   }
-  if started && !cur.trim().is_empty() { tokens.push(cur.trim().to_string()); }
-  tokens
+  s.len()
+}
+
+/// The end of an attribute holding enum variant names (see [`split_attr_tokens`])
+fn names_attr_end(s: &str) -> usize {
+  s.match_indices(')')
+    .map(|(i, _)| i + 1)
+    .find(|&end| {
+      let after = s[end..].trim_start();
+      after.is_empty() || (after.starts_with('@') && after.len() < s.len() - end)
+    })
+    .unwrap_or(s.len())
 }
 
 fn apply_attr_token(sf: &mut SnapField, token: &str) -> Result<(), SchemaError> {
@@ -520,13 +587,8 @@ fn apply_attr_token(sf: &mut SnapField, token: &str) -> Result<(), SchemaError> 
 }
 
 fn parse_snap_type(s: &str) -> Result<SnapType, SchemaError> {
-  if let Some(body) = s.strip_prefix("Enum(").and_then(|x| x.strip_suffix(')')) {
-    let pairs = body.split(',').map(|pair| {
-      let (name, id) = pair.split_once('=')
-        .ok_or_else(|| SchemaError(format!("snapshot: bad enum variant: {}", pair)))?;
-      Ok((name.trim().to_string(), id.trim().parse().map_err(|_| SchemaError(format!("snapshot: bad variant id: {}", id)))?))
-    }).collect::<Result<Vec<_>, SchemaError>>()?;
-    return Ok(SnapType::Enum(pairs));
+  if let Some((pairs, _)) = scan_enum_type(s) {
+    return Ok(SnapType::Enum(pairs.into_iter().map(|(name, id)| (name.to_string(), id)).collect()));
   }
 
   if let Some((base, bracket)) = s.strip_suffix(']').and_then(|x| x.split_once('[')) {
@@ -697,6 +759,60 @@ model Track {
     assert!(matches!(images.location, FieldLocation::Body { .. }));
     assert!(matches!(&images.ty, FieldType::RefList(ri)
       if matches!(&ri.binding, RefBinding::IdList { rev_tree } if rev_tree == "Image.galleries->Gallery")));
+  }
+
+  /// Variant names are free text: spaces, any script, and characters the snapshot itself uses. The enum type,
+  /// `@variant` and an enum `@default` must all read back, attributes after them included.
+  #[test]
+  fn snapshot_round_trips_free_text_variant_names() {
+    let schema = parse_schema("
+enum Status {
+    Подтверждено
+    На проверке {
+        reviewer  String
+    }
+    Отклонено, увы (совсем) | 24\" экран :) {
+        reason    String
+    }
+    a=1
+    待機 中 🚀
+    with  two spaces @home
+}
+
+model Sheet {
+    status  Status  @default(На проверке) @index
+    title   String
+}
+");
+    let s1 = serialize_snapshot(&schema);
+    let reparsed = parse_snapshot(&s1).unwrap_or_else(|e| panic!("{}\n{}", e, s1));
+    assert_eq!(s1, serialize_snapshot(&reparsed));
+
+    let sheet = &reparsed.models[0];
+    let status = sheet.fields.iter().find(|f| f.name == "status").unwrap();
+    let FieldType::Enum(ei) = &status.ty else { panic!("status is not an enum") };
+    for (id, name) in ["Подтверждено", "На проверке", "Отклонено, увы (совсем)", "24\" экран :)", "a=1", "待機 中 🚀", "with  two spaces @home"].iter().enumerate() {
+      assert_eq!(ei.variants_map.get(*name), Some(&(id as u16)), "{}", name);
+    }
+    assert!(!status.indexes.is_empty(), "the attribute after the default is lost");
+    let reason = sheet.fields.iter().find(|f| f.name == "reason").unwrap();
+    assert!(matches!(&reason.condition, FieldExistsCondition::EnumValue { variants, .. } if variants == &[2, 3]));
+  }
+
+  /// The text 0.19.1 and older stored, verbatim: ids are pinned and need not start at 0 or be contiguous
+  #[test]
+  fn snapshot_reads_stored_enum_with_spaces() {
+    let text = "Entity Sheet {\n  id UInt @id @default(autoincrement())\n  status Enum(Подтверждено=0,На проверке=3,Отклонено=12) @nullable @slot(4)\n}\n";
+    let schema = parse_snapshot(text).unwrap();
+    assert_eq!(serialize_snapshot(&schema), text);
+  }
+
+  #[test]
+  fn snapshot_reports_a_malformed_enum() {
+    for ty in ["Enum(a=0,b c", "Enum(a b)", "Enum(a=99999)"] {
+      let err = parse_snapshot(&format!("Entity M {{\n  s {} @slot(4)\n}}\n", ty)).unwrap_err();
+      assert!(err.0.contains("malformed enum type"), "{}: {}", ty, err.0);
+    }
   }
 
   /// Targeted check that parse_snapshot restored the resolved state (not just the text)

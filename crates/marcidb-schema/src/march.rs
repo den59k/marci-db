@@ -3,7 +3,7 @@
 //! — the runtime engine (`marcidb`) only ever consumes the resulting snapshot via `parse_snapshot` and the
 //! ops via `apply`. A migration file is a list of SELF-CONTAINED actions, one per line.
 
-use crate::{Entity, Field, MigrateOp, Schema, SchemaError, schema::split_outside_quotes, serialize_field};
+use crate::{Entity, Field, MigrateOp, Schema, SchemaError, serialize_field, snapshot::{scan_enum_type, split_attr_tokens, split_field_line}};
 
 // ─────────────────────────── rendering (ops → .march text) ───────────────────────────
 
@@ -197,10 +197,18 @@ fn field_name_of(line: &str) -> &str {
     line.split_whitespace().next().unwrap_or("")
 }
 
-/// The whitespace-separated tokens of a field line, a double-quoted string of a default kept whole: its
-/// spaces are not separators (a rewrite of the line must not collapse them) and an `@index` in it is no token.
+/// The tokens of a field line — name, type, then the attributes — as the snapshot parser reads them: the text
+/// of a default or of an enum variant name stays whole (a rewrite of the line must not collapse its spaces, and
+/// an `@index` in it is no token). A line that is no field (`@retired(N)`) is one token.
 fn tokens(line: &str) -> impl Iterator<Item = &str> {
-    split_outside_quotes(line, char::is_whitespace).into_iter().filter(|t| !t.is_empty())
+    match split_field_line(line) {
+        Ok((name, ty, attrs)) => {
+            let mut toks = vec![name, ty];
+            toks.extend(split_attr_tokens(attrs, scan_enum_type(ty).is_some()));
+            toks
+        }
+        Err(_) => vec![line.trim()],
+    }.into_iter()
 }
 
 /// Extracts the Body `@slot(N)` from a field line, if any (virtual fields have none).
@@ -270,12 +278,20 @@ fn check_layout_preserved(path: &str, old_line: &str, new_line: &str) -> Result<
     ));
 
     if old.location != new.location { return Err(mismatch("storage location", &old.location, &new.location)); }
-    if old.ty != new.ty { return Err(mismatch("type", &old.ty, &new.ty)); }
+    if old.ty != new.ty && !only_adds_variants(&old.ty, &new.ty) { return Err(mismatch("type", &old.ty, &new.ty)); }
     if old.binding != new.binding {
         return Err(mismatch("relation binding",
             old.binding.as_deref().unwrap_or("none"), new.binding.as_deref().unwrap_or("none")));
     }
     Ok(())
+}
+
+/// Both types are enums and the new one keeps every old variant under its id: stored rows hold only the id.
+fn only_adds_variants(old: &str, new: &str) -> bool {
+    match (scan_enum_type(old), scan_enum_type(new)) {
+        (Some((old, _)), Some((new, _))) => old.iter().all(|pair| new.contains(pair)),
+        _ => false,
+    }
 }
 
 /// Splits snapshot text into blocks `(entity name, field lines)`, preserving order.
@@ -519,6 +535,31 @@ mod tests {
         // The correct, generator-shaped action is still accepted
         let ok = evolve(&snap, "alter field Enrollment.class Class @nullable @slot(4) @field_value @onDelete(Restrict)").unwrap();
         assert!(ok.contains("@onDelete(Restrict)"), "valid alter did not apply:\n{}", ok);
+    }
+
+    /// Variant names with spaces go through generate → migrate whole: the new variant arrives, index actions
+    /// rewrite the line without touching the names, and a renumbered or removed variant is refused.
+    #[test]
+    fn enum_with_spaces_survives_generate_then_migrate() {
+        let v0 = parse_schema("enum Status {\n  Готово\n  На  проверке\n}\nmodel Sheet {\n  status Status @default(На  проверке)\n}");
+        let snap0 = evolve("", &serialize_migration(&diff(&parse_schema(""), &v0).unwrap(), &v0)).unwrap();
+        assert_eq!(canon(&snap0), serialize_snapshot(&v0));
+
+        let mut v1 = parse_schema("enum Status {\n  Готово\n  На  проверке\n  Не принято\n}\nmodel Sheet {\n  status Status @default(На  проверке) @index\n}");
+        let prev = parse_snapshot(&snap0).unwrap();
+        reconcile(&mut v1, &prev);
+        let m1 = serialize_migration(&diff(&prev, &v1).unwrap(), &v1);
+        assert!(m1.contains("alter field Sheet.status"), "m1:\n{}", m1);
+        let snap1 = evolve(&snap0, &m1).unwrap();
+        assert_eq!(canon(&snap1), serialize_snapshot(&v1));
+
+        let dropped = evolve(&snap1, "drop index Sheet.status").unwrap();
+        assert!(dropped.contains("status Enum(Готово=0,На  проверке=1,Не принято=2) @slot(4) @default(На  проверке)\n"), "{}", dropped);
+
+        for ty in ["Enum(Готово=0,На  проверке=2,Не принято=1)", "Enum(Готово=0,На  другое=1,Не принято=2)"] {
+            let err = evolve(&snap1, &format!("alter field Sheet.status {} @slot(4)", ty)).unwrap_err();
+            assert!(err.0.contains("type"), "unhelpful error: {}", err.0);
+        }
     }
 
     /// Two fields must never share an offset slot — they would each overwrite the other's bytes — and a

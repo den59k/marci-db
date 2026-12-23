@@ -429,3 +429,82 @@ fn an_empty_database_backs_up_and_restores() {
     let (restored, _) = restore_bytes(&parent.path().join("meta"), &bytes, false).unwrap();
     assert_eq!(restored.list_trees().unwrap(), db.list_trees().unwrap());
 }
+
+const FREE_TEXT_ENUM: &str = "
+enum Status {
+    Подтверждено
+    На проверке {
+        reviewer  String
+    }
+    Отклонено, увы (совсем)
+}
+
+model Sheet {
+    title   String
+    status  Status  @default(На проверке) @index
+}
+";
+
+/// Enum variants are free text. A database whose variants hold spaces must reopen from its stored schema
+/// (0.19.1 panicked there), and go through backup and restore.
+#[test]
+fn an_enum_with_spaces_survives_reopen_and_restore() {
+    let root = tempdir().unwrap();
+    let (dir, copy) = (root.path().join("db"), root.path().join("copy"));
+    let query = json!({ "title": true, "status": true, "reviewer": true });
+
+    let db = create_at(&dir, FREE_TEXT_ENUM);
+    insert_data(&db, "Sheet", json!({ "title": "a", "status": "Подтверждено" }));
+    insert_data(&db, "Sheet", json!({ "title": "b", "status": "На проверке", "reviewer": "Анна" }));
+    insert_data(&db, "Sheet", json!({ "title": "c", "status": "Отклонено, увы (совсем)" }));
+    let (rows, snapshot) = (get_data(&db, "Sheet", query.clone()), serialize_snapshot(&db.schema));
+    drop(db);
+
+    let db = MarciDB::try_open(path(&dir)).unwrap();
+    assert_eq!(serialize_snapshot(&db.schema), snapshot);
+    assert_eq!(get_data(&db, "Sheet", query.clone()), rows);
+
+    let mut file = Vec::new();
+    db.backup_begin().unwrap().write_to(&mut file).unwrap();
+    let (restored, _) = MarciDB::restore(path(&copy), &file[..], &RestoreOptions::default()).unwrap();
+    assert_eq!(serialize_snapshot(&restored.schema), snapshot);
+    assert_eq!(get_data(&restored, "Sheet", query), rows);
+    assert_eq!(
+        get_data(&restored, "Sheet", json!({ "title": true, "$where": { "status": "На проверке" } })),
+        json!([{ "title": "b" }])
+    );
+}
+
+/// A schema whose stored text does not read back: the field name holds a space.
+fn unreadable_schema() -> marcidb::Schema {
+    let mut schema = try_parse_schema("model User {\n  name String\n}").unwrap();
+    schema.models[0].fields[1].name = "full name".to_string();
+    schema
+}
+
+/// An unreadable stored schema is an error of the open, not a panic; a backup carrying one is refused
+/// before the database it would replace is touched.
+#[test]
+fn an_unreadable_schema_is_an_error_and_never_replaces_a_database() {
+    let root = tempdir().unwrap();
+    let (bad, live) = (root.path().join("bad"), root.path().join("live"));
+    fs::create_dir_all(&bad).unwrap();
+
+    let db = MarciDB::create(unreadable_schema(), path(&bad));
+    let mut file = Vec::new();
+    db.backup_begin().unwrap().write_to(&mut file).unwrap();
+    drop(db);
+    match MarciDB::try_open(path(&bad)) {
+        Err(marcidb::StorageError::InvalidSchema(reason)) => assert!(reason.contains("User.full"), "{}", reason),
+        Err(e) => panic!("unexpected error: {}", e),
+        Ok(_) => panic!("an unreadable schema was opened"),
+    }
+
+    let db = create_at(&live, "model User {\n  name String\n}");
+    insert_data(&db, "User", json!({ "name": "Ann" }));
+    drop(db);
+    let options = RestoreOptions { overwrite: true, ..Default::default() };
+    assert!(matches!(MarciDB::restore(path(&live), &file[..], &options), Err(BackupError::Format(_))));
+    let db = MarciDB::try_open(path(&live)).unwrap();
+    assert_eq!(get_data(&db, "User", json!({ "name": true })), json!([{ "name": "Ann" }]));
+}

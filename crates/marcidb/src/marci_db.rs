@@ -103,7 +103,7 @@ impl MarciDB {
   }
 
   /// Fallible [`MarciDB::open`]: returns a [`StorageError`] instead of panicking on a storage fault.
-  /// (A structurally corrupt stored snapshot is still treated as a hard invariant and panics.)
+  /// A stored schema snapshot that cannot be read is [`StorageError::InvalidSchema`].
   pub fn try_open(path: &str) -> Result<MarciDB, StorageError> {
     MarciDB::try_open_with_options(path, &OpenOptions::default())
   }
@@ -116,14 +116,15 @@ impl MarciDB {
       let rx = db.begin_read()?;
       match rx.get_tree(META_TREE)? {
         Some(meta) => meta.get(b"schema")?
-          .map(|v| String::from_utf8(v.to_vec()).expect("stored schema must be valid UTF-8"))
+          .map(|v| String::from_utf8(v.to_vec()).map_err(|e| StorageError::InvalidSchema(e.to_string())))
+          .transpose()?
           .unwrap_or_default(),
         None => String::new(),
       }
     };
 
     // The snapshot is already flat and validated — parse_snapshot restores the schema one-to-one
-    let schema = parse_snapshot(&snapshot_text).expect("stored snapshot must be valid");
+    let schema = parse_snapshot(&snapshot_text).map_err(|e| StorageError::InvalidSchema(e.to_string()))?;
     let model_by_name = schema.build_model_name_map();
 
     let rx = db.begin_read()?;

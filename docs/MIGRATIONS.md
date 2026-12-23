@@ -87,6 +87,8 @@ pinned tokens:
   parent's key prefix, e.g. a struct or a composite-key child), `@field_value` (the target id is held in
   this field), or `@index_tree(Name)` (a secondary tree maps the relation). `@rev(field)` names the
   matching field on the other side.
+- `Enum(name=id,...)` — an enum's variants with their pinned ids. Names are free text (`На проверке=1`), so a
+  parser must not split the line on whitespace: a name ends at `=<id>` followed by `,` or the closing `)`.
 - `@variant(disc:a|b)` — marks an enum payload field present only for those variants.
 
 A relation's binding is derived from the schema's key/`@bind` structure and **pinned** in the snapshot, so

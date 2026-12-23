@@ -54,6 +54,9 @@ pub fn parse_enum_block(
             if name.is_empty() {
                 return Err(SchemaError(format!("Empty variant name in enum line: \"{}\"", line)));
             }
+            if !crate::snapshot::is_storable_variant_name(name) {
+                return Err(SchemaError(format!("Variant name \"{}\" is not supported: it contains a sequence the schema snapshot uses as a separator (`=<number>,`, `=<number>) ` or `) @`)", name)));
+            }
             let next_index = variants_map.len() as u16;
             let variant = *variants_map.entry(name.to_string()).or_insert(next_index);
             if line_variants.contains(&variant) {
@@ -158,6 +161,16 @@ mod tests {
 
         assert_eq!(en.fields.len(), 1);
         assert_eq!(en.fields[0].variants, vec![1, 2]);
+    }
+
+    /// Names the stored snapshot could not tell from its own syntax are refused before they reach the disk
+    #[test]
+    fn test_parse_enum_unstorable_name() {
+        for name in ["a=1,b", "a=1) b", "a) @b"] {
+            let text = format!("{}\n}}", name);
+            let err = parse_enum_block(&mut text.lines().peekable()).unwrap_err();
+            assert!(err.0.contains("is not supported"), "{}: {}", name, err.0);
+        }
     }
 
     #[test]

@@ -246,7 +246,7 @@ fn open_inner(path: *const c_char, options_json: *const c_char) -> Result<DbHand
         .map_err(|e| Fault::internal(format!("cannot create data dir '{}': {}", path, e)))?;
 
     let db = MarciDB::try_open_with_options(path, &options)
-        .map_err(|e| Fault::internal(format!("failed to open database '{}': {:?}", path, e)))?
+        .map_err(|e| Fault::internal(format!("failed to open database '{}': {}", path, e)))?
         .with_providers(build_providers());
 
     Ok(DbHandle::new(db))

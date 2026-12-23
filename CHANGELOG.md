@@ -6,6 +6,11 @@ when cutting a release.
 
 ## Unreleased
 
+### Bug Fixes
+
+- schema: a database with an enum variant name containing a space (`На проверке`) could not be opened again after a restart — every request to it, `$snapshot` and `$backup` included, answered `500`. The stored schema was written correctly and is now read correctly, so such databases open as they are. The `.march` tokenizer had the same flaw; `$migrate` now also accepts an `alter field` that adds enum variants, which it refused as a type change.
+- engine: a stored schema that cannot be read is an error naming the reason (`StorageError::InvalidSchema`) instead of a panic, and `$restore` refuses a backup carrying one before it replaces the live database.
+
 ### Features
 
 - auth: scoped tokens — a server with a token also accepts, for each database, the lowercase hex of `HMAC-SHA256(server token, <db>)`, which opens that database's data routes (model routes, journals, `$transaction`, `$snapshot`, `$reindex`, `$watch`) and is answered `403` (`kind: "forbidden"`, new) on its admin routes (`DELETE /:db`, `$sync`, `$migrate`, `$backup`, `$restore`); on any other database it is a `401`. Nothing to configure: a host holding the server's token derives each project's token itself. `GET /$health` reports `"scopedTokens": true`; tokens are now compared in constant time. The TS client knows the `forbidden` kind. See [Scoped tokens](docs/HTTP-API.md#scoped-tokens).

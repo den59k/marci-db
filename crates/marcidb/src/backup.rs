@@ -37,7 +37,7 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::error::RequireTree;
 use crate::marci_db::{OpenOptions, open_database};
 use crate::migrate::META_TREE;
-use crate::schema::serialize_snapshot;
+use crate::schema::{parse_snapshot, serialize_snapshot};
 use crate::{MarciDB, StorageError};
 
 /// The eight bytes every `.marcibin` file starts with.
@@ -729,6 +729,9 @@ fn write_staging<R: Read>(staging: &Path, input: R, open: &OpenOptions) -> Resul
   let db: Database = open_database(&staging.to_string_lossy(), open)?;
   let mut reader = BackupReader::open(input)?;
   let header = reader.header().clone();
+  // The restored database is opened only after it has replaced the old one, so a schema this engine cannot
+  // read must be refused here.
+  parse_snapshot(&header.schema).map_err(|e| BackupError::Format(format!("its schema cannot be read: {}", e)))?;
 
   let mut entries_total = 0u64;
   while let Some(mut section) = reader.next_section()? {
